@@ -693,3 +693,154 @@ def discover_prefix(prefix_obj, dns_servers=None, perform_dns=True, max_workers=
         _stop_ssh_master(jumphost, socket_path)
 
     return {'discovered': discovered, 'total_scanned': len(hosts), 'total_up': total_up}
+
+
+class JumpHostUnavailable(Exception):
+    """The configured SSH jumphost could not be reached and fallback to local ping is disabled."""
+
+
+def ping_single_ip(ip_obj, settings=None, log=None):
+    """
+    Ping one IPAddress now and record the result.
+
+    This is the single code path behind the "Ping Now" button, the
+    SingleIPPingJob and the ``ping-now`` REST API action, so all three
+    behave the same way: they honour the effective SSH jumphost for the
+    containing prefix, the configured ping count/timeout, DNS lookup and
+    DNS sync settings, and they emit ScanEvents for state changes.
+
+    Returns the updated PingResult.
+    Raises JumpHostUnavailable if the jumphost cannot be reached and
+    ``ssh_fallback_to_local`` is disabled.
+    """
+    from ipam.models import Prefix
+
+    from .jobs import _resolve_jumphost
+    from .models import DnsHistory, PingHistory, PingResult, PluginSettings, ScanEvent
+
+    log = log or logger
+    if settings is None:
+        settings = PluginSettings.load()
+
+    ip_str = str(ip_obj.address.ip)
+
+    # Resolve jumphost: find the most specific containing prefix for this IP.
+    # (IPNetworkField has no prefixlen transform, so pick it in Python —
+    # an IP only has a handful of containing prefixes.)
+    parent_prefix = max(
+        Prefix.objects.filter(prefix__net_contains_or_equals=ip_str, vrf=ip_obj.vrf),
+        key=lambda p: p.prefix.prefixlen,
+        default=None,
+    )
+    jumphost, fallback = _resolve_jumphost(parent_prefix, settings)
+
+    ssh_socket = None
+    ssh_target = None
+    socket_path = None
+    if jumphost:
+        socket_path = f'/tmp/netbox-ping-single-{jumphost.pk}-{ip_obj.pk}-{os.getpid()}.sock'
+        try:
+            _start_ssh_master(jumphost, socket_path)
+            ssh_socket = socket_path
+            ssh_target = f'{jumphost.username}@{jumphost.host}'
+            log.info(f'SSH master to {jumphost.host} established')
+        except Exception as e:
+            if fallback:
+                log.warning(f'SSH master to {jumphost.host} failed, falling back to local: {e}')
+            else:
+                raise JumpHostUnavailable(
+                    f'SSH jumphost {jumphost.host} is unreachable and fallback to local ping is disabled: {e}'
+                ) from e
+
+    try:
+        ping_data = ping_host(
+            ip_str,
+            count=getattr(settings, 'ping_count', 2),
+            timeout=settings.ping_timeout,
+            ssh_socket=ssh_socket,
+            ssh_target=ssh_target,
+        )
+    finally:
+        if ssh_socket and jumphost and socket_path:
+            _stop_ssh_master(jumphost, socket_path)
+
+    dns_name = ''
+    dns_attempted = False
+    if settings.perform_dns_lookup and ping_data['is_reachable']:
+        dns_attempted = True
+        dns_name = resolve_dns(ip_str, settings.get_dns_servers())
+
+    now = timezone.now()
+    existing_last_seen = None
+    existing_dns_name = ''
+    existing = PingResult.objects.filter(ip_address=ip_obj).first()
+    if existing is not None:
+        existing_last_seen = existing.last_seen
+        existing_dns_name = existing.dns_name or ''
+        # Detect state changes for digest events
+        if not existing.is_skipped:
+            if existing.is_reachable and not ping_data['is_reachable']:
+                ScanEvent.objects.create(
+                    event_type='ip_went_down',
+                    ip_address=ip_obj,
+                    detail={
+                        'dns_name': existing_dns_name,
+                        'last_response_ms': existing.response_time_ms,
+                    },
+                )
+            elif not existing.is_reachable and ping_data['is_reachable']:
+                ScanEvent.objects.create(
+                    event_type='ip_came_up',
+                    ip_address=ip_obj,
+                    detail={
+                        'dns_name': dns_name or existing_dns_name,
+                        'response_time_ms': ping_data['response_time_ms'],
+                    },
+                )
+
+    ping_result, _ = PingResult.objects.update_or_create(
+        ip_address=ip_obj,
+        defaults={
+            'is_reachable': ping_data['is_reachable'],
+            'is_skipped': False,
+            'response_time_ms': ping_data['response_time_ms'],
+            'dns_name': dns_name or existing_dns_name,
+            'last_checked': now,
+            'last_seen': now if ping_data['is_reachable'] else existing_last_seen,
+        },
+    )
+    PingHistory.objects.create(
+        ip_address=ip_obj,
+        is_reachable=ping_data['is_reachable'],
+        response_time_ms=ping_data['response_time_ms'],
+        dns_name=dns_name,
+        checked_at=now,
+    )
+
+    # DNS sync
+    if settings.dns_sync_to_netbox:
+        current_netbox_dns = ip_obj.dns_name or ''
+        should_update, new_value = _compute_dns_sync(
+            dns_name, ping_data['is_reachable'], dns_attempted,
+            current_netbox_dns, settings,
+        )
+        if should_update:
+            ip_obj.dns_name = new_value
+            ip_obj.save(update_fields=['dns_name'])
+            DnsHistory.objects.create(
+                ip_address=ip_obj,
+                old_dns_name=current_netbox_dns,
+                new_dns_name=new_value,
+                changed_at=now,
+            )
+            ScanEvent.objects.create(
+                event_type='dns_changed',
+                ip_address=ip_obj,
+                detail={
+                    'old_dns': current_netbox_dns,
+                    'new_dns': new_value,
+                },
+            )
+
+    log.info(f'{ip_str} is {"up" if ping_data["is_reachable"] else "down"}')
+    return ping_result

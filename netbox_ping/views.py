@@ -277,8 +277,7 @@ class IPPingSingleActionView(LoginRequiredMixin, PermissionRequiredMixin, View):
     permission_required = 'netbox_ping.view_pingresult'
 
     def get(self, request, pk):
-        from django.utils import timezone
-        from .utils import ping_host, resolve_dns, _compute_dns_sync
+        from .utils import ping_single_ip, JumpHostUnavailable
 
         ip_obj = get_object_or_404(IPAddress, pk=pk)
         ip_str = str(ip_obj.address.ip)
@@ -290,62 +289,14 @@ class IPPingSingleActionView(LoginRequiredMixin, PermissionRequiredMixin, View):
                 f'{ip_str} has "reserved" status and would be skipped during automatic scans. Pinging anyway since you requested it.',
             )
 
-        ping_data = ping_host(ip_str)
-        dns_name = ''
-        dns_attempted = False
-        if settings.perform_dns_lookup and ping_data['is_reachable']:
-            dns_attempted = True
-            dns_name = resolve_dns(ip_str, settings.get_dns_servers())
-
-        now = timezone.now()
-        existing_last_seen = None
         try:
-            existing = PingResult.objects.get(ip_address=ip_obj)
-            existing_last_seen = existing.last_seen
-        except PingResult.DoesNotExist:
-            pass
+            ping_result = ping_single_ip(ip_obj, settings=settings)
+        except JumpHostUnavailable as e:
+            messages.error(request, str(e))
+            return redirect(ip_obj.get_absolute_url() + 'ping/')
 
-        PingResult.objects.update_or_create(
-            ip_address=ip_obj,
-            defaults={
-                'is_reachable': ping_data['is_reachable'],
-                'is_skipped': False,
-                'response_time_ms': ping_data['response_time_ms'],
-                'dns_name': dns_name or (
-                    PingResult.objects.filter(ip_address=ip_obj)
-                    .values_list('dns_name', flat=True).first() or ''
-                ),
-                'last_checked': now,
-                'last_seen': now if ping_data['is_reachable'] else existing_last_seen,
-            },
-        )
-        PingHistory.objects.create(
-            ip_address=ip_obj,
-            is_reachable=ping_data['is_reachable'],
-            response_time_ms=ping_data['response_time_ms'],
-            dns_name=dns_name,
-            checked_at=now,
-        )
-
-        # DNS sync
-        if settings.dns_sync_to_netbox:
-            current_netbox_dns = ip_obj.dns_name or ''
-            should_update, new_value = _compute_dns_sync(
-                dns_name, ping_data['is_reachable'], dns_attempted,
-                current_netbox_dns, settings,
-            )
-            if should_update:
-                ip_obj.dns_name = new_value
-                ip_obj.save(update_fields=['dns_name'])
-                DnsHistory.objects.create(
-                    ip_address=ip_obj,
-                    old_dns_name=current_netbox_dns,
-                    new_dns_name=new_value,
-                    changed_at=now,
-                )
-
-        if ping_data['is_reachable']:
-            rtt = ping_data['response_time_ms']
+        if ping_result.is_reachable:
+            rtt = ping_result.response_time_ms
             rtt_str = f' ({rtt:.1f}ms)' if rtt else ''
             messages.success(request, f'{ip_str} is up{rtt_str}')
         else:
