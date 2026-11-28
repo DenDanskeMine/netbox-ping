@@ -45,6 +45,7 @@ A NetBox plugin for pinging, discovering, and monitoring IP addresses directly f
 - Status tabs on IP Address and Prefix detail pages
 - All operations run as background jobs
 - REST API for ping results, history, and scan results
+- On-demand ping over the API (`POST /api/plugins/netbox-ping/ping-results/ping-now/`), same behaviour as the Ping Now button
 - Dark mode compatible
 
 ## Screenshots
@@ -158,6 +159,31 @@ Uses NetBox's existing `EMAIL` settings from `configuration.py`.
 | Send on Change Only | Skip sending if nothing happened |
 
 Emails show state transitions per IP (e.g. Up -> Down, Down -> Stale, Stale -> Deleted) so you can see the current state at a glance.
+
+## REST API: ping on demand
+
+`POST /api/plugins/netbox-ping/ping-results/ping-now/` pings one IP address
+right away and returns its updated Ping Result. It runs the same code as the
+**Ping Now** button: the effective SSH jumphost, ping count/timeout, DNS lookup
+and DNS sync settings all apply, and a Ping History entry is recorded.
+
+```bash
+curl -X POST https://netbox.example.com/api/plugins/netbox-ping/ping-results/ping-now/ \
+  -H "Authorization: Bearer $NETBOX_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"ip_address": 42}'
+```
+
+| Status | Meaning |
+|--------|---------|
+| 200 | Ping done; body is the Ping Result (`is_reachable`, `response_time_ms`, `last_checked`, uptime…) |
+| 400 | `ip_address` missing or not an integer ID |
+| 403 | Missing `netbox_ping.add_pingresult` / `netbox_ping.change_pingresult`, or the token is read-only |
+| 404 | IP address does not exist or the user cannot view it |
+| 503 | The jumphost is unreachable and *Fallback to local* is disabled |
+
+The ping runs inside the request, so expect it to take up to
+`ping_count × ping_timeout` seconds (plus SSH setup when a jumphost is used).
 
 ## Navigation
 

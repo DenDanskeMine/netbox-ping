@@ -3,6 +3,7 @@ from rest_framework import status, viewsets, mixins
 from rest_framework.decorators import action
 from rest_framework.response import Response
 
+from ipam.models import IPAddress
 from netbox.api.viewsets import NetBoxModelViewSet
 from ..models import PingResult, PingHistory, SubnetScanResult, UptimeReset
 from ..filtersets import PingResultFilterSet, PingHistoryFilterSet, SubnetScanResultFilterSet
@@ -82,6 +83,54 @@ class PingResultViewSet(NetBoxModelViewSet):
             },
             status=status.HTTP_200_OK,
         )
+
+    @action(detail=False, methods=['post'], url_path='ping-now')
+    def ping_now(self, request):
+        """Ping one IP address immediately and return its updated PingResult.
+
+        Runs the same code as the "Ping Now" button on the IP address page
+        (jumphost, ping count/timeout, DNS lookup and DNS sync settings are
+        honoured) and records a PingHistory entry. The ping runs inside the
+        request, so the response carries the fresh result.
+
+        Body: {"ip_address": <IPAddress ID>}
+
+        Permission: netbox_ping.add_pingresult (enforced by NetBox for any
+        POST to this viewset, which also rejects read-only tokens) and
+        netbox_ping.change_pingresult (the ping may update an existing
+        result), plus view access to the IP address.
+        """
+        from ..utils import JumpHostUnavailable, ping_single_ip
+
+        if not request.user.has_perm('netbox_ping.change_pingresult'):
+            return Response(
+                {'detail': 'You do not have permission to ping IP addresses.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        ip_id = request.data.get('ip_address')
+        try:
+            ip_id = int(ip_id)
+        except (TypeError, ValueError):
+            return Response(
+                {'ip_address': 'An IP address ID (integer) is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        ip_obj = IPAddress.objects.restrict(request.user, 'view').filter(pk=ip_id).first()
+        if ip_obj is None:
+            return Response(
+                {'ip_address': f'IP address {ip_id} not found.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        try:
+            ping_result = ping_single_ip(ip_obj)
+        except JumpHostUnavailable as e:
+            return Response({'detail': str(e)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        serializer = self.get_serializer(ping_result)
+        return Response(serializer.data, status=status.HTTP_200_OK)
 
 
 class PingHistoryViewSet(NetBoxModelViewSet):
